@@ -1,0 +1,74 @@
+# ── Stage 2: Instruction Fine-tuning with LoRA ───────────────────────────────
+# Freeze Vision Encoder. Apply LoRA on ALL linear layers of the LLM.
+# Projector (connector) remains trainable.
+# Goal: teach instruction-following and radiology report generation.
+
+experiment: stage2_lora_v2
+stage: lora_instruction_finetune
+
+# ── Model ─────────────────────────────────────────────────────────────────────
+lm_name: meta-llama/Llama-3.2-1B-Instruct
+connector_type: mlp
+num_images: 2
+
+# Stage 1 checkpoint — projector weights to load before LoRA training
+stage1_checkpoint: checkpoints/stage1/stage1_best.pt
+
+# Freeze flags
+freeze_vision_encoder: true
+freeze_llm_base: true   # freeze base LLM weights; LoRA adapters will be unfrozen
+
+# ── LoRA ──────────────────────────────────────────────────────────────────────
+lora_rank: 16
+lora_alpha: 32
+lora_dropout: 0.05
+# All linear layers in attention + MLP blocks
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# ── Data ──────────────────────────────────────────────────────────────────────
+data_root: data/
+jsonl_dir: data/
+batch_size: 4
+num_workers: 4
+image_size: 224
+seed: 42
+max_token_len: 256
+
+# ── Optimiser ─────────────────────────────────────────────────────────────────
+learning_rate: 2.0e-4
+weight_decay: 0.01
+warmup_steps: 200
+max_grad_norm: 1.0
+
+# Mixed precision: bf16 recommended for Llama on Ampere+
+precision: bf16
+gradient_checkpointing: true
+
+# ── Schedule ──────────────────────────────────────────────────────────────────
+epochs: 5
+
+# ── Logging & checkpointing ───────────────────────────────────────────────────
+log_every: 20
+eval_every: 1           # epochs
+checkpoint_dir: checkpoints/stage2/
+best_metric: bleu4      # save best checkpoint by BLEU-4
+
+# number of val batches used to compute BLEU during validation
+val_gen_batches: 20     # set lower to speed up validation
+
+# ── Generation ────────────────────────────────────────────────────────────────
+max_new_tokens: 128
+temperature: 0.7
+top_p: 0.9
+
+# ── Overfit-batch test ────────────────────────────────────────────────────────
+overfit_batch: false
+overfit_steps: 30
+overfit_target_loss: 1.0
