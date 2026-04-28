@@ -1,0 +1,52 @@
+# ── Stage 2: Instruction Tuning ───────────────────────────────────────────────
+# Fine-tune from Stage 1 checkpoint with instruction-formatted data.
+
+experiment: instruction_tune_v1
+stage: instruction_tune
+
+# Stage 1 checkpoint to load
+pretrain_checkpoint: checkpoints/pretrain/best.pt
+
+# Model — loaded from checkpoint; lm_name stored inside the checkpoint
+connector_type: mlp
+
+# Data
+data_root: /media/safe_nas_storage/01_Development/D4/00_Personal/uyenntb/04_VLM_demo/data
+instruction_jsonl: /media/safe_nas_storage/01_Development/D4/00_Personal/uyenntb/04_VLM_demo/data/instruction_train.jsonl
+val_instruction_jsonl: /media/safe_nas_storage/01_Development/D4/00_Personal/uyenntb/04_VLM_demo/data/instruction_val.jsonl
+batch_size: 8
+num_workers: 4
+image_size: 224
+seed: 42
+
+# Training
+epochs: 20
+learning_rate: 1.0e-4
+weight_decay: 0.01
+warmup_steps: 200
+max_grad_norm: 1.0
+fp16: true
+gradient_checkpointing: false
+
+# LoRA (optional — set use_lora: true to only train LoRA adapters on decoder)
+use_lora: false
+lora_rank: 16
+lora_alpha: 32
+lora_dropout: 0.05
+
+# Tokenizer
+tokenizer: gpt2
+max_token_len: 256
+
+# Logging & checkpointing
+log_every: 50
+eval_every: 1
+save_every: 5
+checkpoint_dir: checkpoints/instruction/
+best_metric: bleu4
+
+patience: 5
+
+max_new_tokens: 128
+temperature: 1.0
+top_k: 50

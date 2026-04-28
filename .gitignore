@@ -1,0 +1,35 @@
+# Data and model artifacts (large files — do not commit)
+data/
+checkpoints/
+results/
+*.pt
+*.pth
+
+# Cached CLIP features
+*.cache
+clip_features_*.pt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+.venv/
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp

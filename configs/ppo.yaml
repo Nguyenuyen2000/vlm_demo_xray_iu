@@ -1,0 +1,47 @@
+# ── Stage 3: Alignment Tuning (RLHF / PPO) ────────────────────────────────────
+
+experiment: ppo_v1
+stage: ppo
+
+# Stage 2 checkpoint (policy model)
+sft_checkpoint: checkpoints/instruction/best.pt
+# Reward model checkpoint (trained separately)
+reward_model_checkpoint: checkpoints/reward_model/best.pt
+
+# Model — loaded from checkpoint; lm_name stored inside the checkpoint
+connector_type: mlp
+
+# Data
+data_root: /media/safe_nas_storage/01_Development/D4/00_Personal/uyenntb/04_VLM_demo/data
+preference_jsonl: /media/safe_nas_storage/01_Development/D4/00_Personal/uyenntb/04_VLM_demo/data/preference_pairs.jsonl
+batch_size: 4
+num_workers: 2
+image_size: 224
+seed: 42
+
+# PPO hyperparams (TRL defaults are sane starting points)
+ppo_epochs: 4           # inner epochs per batch
+learning_rate: 1.0e-5
+kl_penalty: 0.1         # β — KL divergence penalty coefficient
+clip_range: 0.2         # PPO clip ratio ε
+vf_coef: 0.1
+adap_kl_ctrl: true      # adaptive KL controller
+target_kl: 0.1
+reward_baseline: true   # subtract mean reward per batch
+
+# Training
+total_steps: 2000
+max_grad_norm: 0.5
+fp16: true
+
+# Tokenizer
+tokenizer: gpt2
+max_token_len: 256
+max_new_tokens: 128
+temperature: 1.0
+top_k: 50
+
+# Logging & checkpointing
+log_every: 20
+save_every: 200
+checkpoint_dir: checkpoints/ppo/

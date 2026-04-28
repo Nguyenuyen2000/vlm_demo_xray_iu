@@ -1,0 +1,214 @@
+# VLM Demo — 3-Stage Training on IU X-Ray
+
+A self-contained demonstration of the three canonical Vision-Language Model (VLM) training stages using the IU X-Ray radiology dataset.
+
+```
+Stage 1 → Pretraining       (visual-language alignment from scratch)
+Stage 2 → Instruction Tuning (instruction-following fine-tuning)
+Stage 3 → Alignment Tuning   (RLHF / PPO with a learned reward model)
+```
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                      VLMModel                           │
+│                                                         │
+│  ┌───────────────┐    ┌──────────────┐                  │
+│  │  CLIP ViT-B/32│ →  │  Connector   │                  │
+│  │  (frozen)     │    │  ┌─────────┐ │                  │
+│  │               │    │  │   MLP   │ │  → visual prefix │
+│  │  [B, 512]     │    │  └─────────┘ │    [B, P, 768]   │
+│  └───────────────┘    │  ┌─────────┐ │                  │
+│                        │  │Q-Former │ │                  │
+│                        │  └─────────┘ │                  │
+│                        └──────────────┘                  │
+│                               ↓                          │
+│                  ┌────────────────────────┐              │
+│                  │  Language Decoder      │              │
+│                  │  GPT-2 style           │              │
+│                  │  12 layers × 768 dim   │              │
+│                  │  (trained from scratch)│              │
+│                  │  → logits [B, T, V]    │              │
+│                  └────────────────────────┘              │
+└─────────────────────────────────────────────────────────┘
+```
+
+| Component | Details |
+|---|---|
+| Vision Encoder | CLIP ViT-B/32 — **frozen** throughout |
+| Connector (default) | 2-layer MLP → 1 visual prefix token |
+| Connector (optional) | Q-Former (BLIP-2 style) → 8 query tokens |
+| Language Decoder | Custom GPT-2 style, ~117M params |
+| Dataset | IU X-Ray (~3,955 reports, ~7,470 images) |
+| Hardware target | RTX 3060 Ti 8GB + RTX 3060 12GB |
+
+---
+
+## Quickstart
+
+### 1. Install dependencies
+```bash
+pip install -r requirements.txt
+```
+
+### 2. Download IU X-Ray dataset
+Go to [https://openi.nlm.nih.gov/faq](https://openi.nlm.nih.gov/faq) and download:
+- `NLMCXR_png.tgz` → extract to `data/images/`
+- `NLMCXR_reports.tgz` → extract to `data/reports/`
+
+Expected structure:
+```
+data/
+  images/   CXR1_1_IM-0001-3001.png  ...
+  reports/  1.xml  2.xml  ...
+```
+
+### 3. Run the full demo (all 3 stages)
+```bash
+python scripts/run_demo.py --data_root data/
+```
+
+For a fast smoke-test (small model, 3 epochs):
+```bash
+python scripts/run_demo.py --data_root data/ --quick
+```
+
+With Q-Former connector instead of MLP:
+```bash
+python scripts/run_demo.py --data_root data/ --connector qformer
+```
+
+### 4. Run stages individually
+
+**Stage 1 — Pretrain:**
+```bash
+python -m src.training.pretrain --config configs/pretrain.yaml
+```
+
+**Stage 2 — Instruction Tuning:**
+```bash
+# Build instruction JSONL files first
+python -m src.data.instruction_dataset --data_root data/ --output_dir data/
+
+# Then train
+python -m src.training.instruction_tune --config configs/instruction_tune.yaml
+```
+
+**Stage 3 — Alignment (RLHF/PPO):**
+```bash
+# Generate preference pairs
+python -m src.data.preference_dataset \
+    --checkpoint checkpoints/instruction/best.pt \
+    --data_root data/ --output data/preference_pairs.jsonl
+
+# Train reward model
+python -m src.training.train_reward_model \
+    --preference_jsonl data/preference_pairs.jsonl
+
+# PPO alignment
+python -m src.training.ppo_train --config configs/ppo.yaml
+```
+
+### 5. Run inference
+```bash
+python scripts/infer.py \
+    --checkpoint checkpoints/ppo/final.pt \
+    --image data/images/CXR1_1_IM-0001-3001.png
+```
+
+### 6. Evaluate alignment (Stage 2 vs Stage 3)
+```bash
+python scripts/evaluate_alignment.py \
+    --stage2_ckpt checkpoints/instruction/best.pt \
+    --stage3_ckpt checkpoints/ppo/final.pt \
+    --reward_ckpt  checkpoints/reward_model/best.pt \
+    --data_root    data/
+```
+
+---
+
+## Training Stage Details
+
+### Stage 1 — Pretraining
+- **Objective**: Align CLIP visual features with the language decoder
+- **Frozen**: CLIP encoder (ViT-B/32)
+- **Trained**: Connector + Language Decoder (from scratch)
+- **Loss**: Teacher-forcing cross-entropy on report tokens
+- **Mixed precision**: fp16 via `torch.cuda.amp`
+- **Target**: BLEU-4 > 0.05 on test set
+
+### Stage 2 — Instruction Tuning
+- **Objective**: Teach the model to follow instructions like *"Describe the findings in this X-ray."*
+- **Input format**: `[CLS] instruction [SEP] response [SEP]`
+- **Loss**: Cross-entropy computed only on response tokens (instruction-masked)
+- **7 instruction templates** applied randomly
+- **Optional**: LoRA adapters (`--use_lora`)
+- **Target**: BLEU-4 ≥ 20% improvement over Stage 1
+
+### Stage 3 — Alignment Tuning (RLHF/PPO)
+- **Preference pairs**: Generated by running Stage 2 with two temperatures; scored with rule-based quality metrics (length, medical keyword coverage, uniqueness)
+- **Reward model**: Vision-language classifier trained on chosen/rejected pairs (Bradley-Terry loss)
+- **PPO**: REINFORCE + KL penalty (β=0.1) to prevent reward hacking
+- **Target**: Win-rate > 55% vs Stage 2 baseline
+
+---
+
+## File Structure
+
+```
+vlm_demo/
+├── configs/
+│   ├── pretrain.yaml
+│   ├── instruction_tune.yaml
+│   └── ppo.yaml
+├── src/
+│   ├── data/
+│   │   ├── iu_xray.py              # base dataset loader
+│   │   ├── instruction_dataset.py  # instruction-format wrapping
+│   │   └── preference_dataset.py   # chosen/rejected pairs for RLHF
+│   ├── models/
+│   │   ├── clip_encoder.py         # frozen CLIP wrapper + disk cache
+│   │   ├── language_decoder.py     # custom GPT-2-style decoder
+│   │   ├── vlm.py                  # VLMModel (full assembly)
+│   │   ├── reward_model.py         # pairwise reward model
+│   │   └── connectors/
+│   │       ├── mlp_connector.py    # 2-layer MLP projection
+│   │       └── qformer_connector.py # BLIP-2 style Q-Former
+│   ├── training/
+│   │   ├── pretrain.py
+│   │   ├── instruction_tune.py
+│   │   ├── train_reward_model.py
+│   │   └── ppo_train.py
+│   └── evaluation/
+│       └── metrics.py              # BLEU, CIDEr, ROUGE-L
+├── scripts/
+│   ├── run_demo.py                 # end-to-end demo
+│   ├── evaluate_alignment.py       # Stage 2 vs Stage 3 comparison
+│   └── infer.py                    # inference on a single image
+├── data/                           # (gitignored) raw + processed
+├── checkpoints/                    # (gitignored) model checkpoints
+└── requirements.txt
+```
+
+---
+
+## Success Criteria
+
+| Stage | Metric | Target |
+|---|---|---|
+| Stage 1 (Pretrain) | BLEU-4 on test | > 0.05 |
+| Stage 2 (Instruction) | BLEU-4 improvement over Stage 1 | ≥ 20% |
+| Stage 3 (Alignment) | Win-rate vs Stage 2 | > 55% |
+| Reward model | Validation accuracy | > 65% |
+
+---
+
+## Hardware Notes
+
+- All stages run on a single GPU (tested on RTX 3060 Ti 8GB with fp16 + batch_size=8)
+- For PPO (Stage 3), use batch_size=4 to stay within 8GB VRAM
+- Enable `gradient_checkpointing: true` in configs if you encounter OOM errors
+- Use `--quick` flag for fast iteration (reduces epochs and model size)
