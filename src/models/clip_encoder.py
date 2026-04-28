@@ -71,7 +71,12 @@ class CLIPEncoder(nn.Module):
             features: Float tensor [B, clip_dim] (L2-normalised)
         """
         images = images.to(self.device)
-        features = self.visual(images.half() if images.dtype != torch.float16 else images)
+        # Use half precision only on CUDA; CPU does not support fp16 convolutions
+        if self.device != "cpu" and str(self.device) != "cpu":
+            images = images.half() if images.dtype != torch.float16 else images
+        else:
+            images = images.float()
+        features = self.visual(images)
         features = features.float()
         features = features / features.norm(dim=-1, keepdim=True)  # L2 normalise
         return features
