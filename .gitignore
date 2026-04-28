@@ -1,5 +1,5 @@
 # Data and model artifacts (large files — do not commit)
-data/
+/data/
 checkpoints/
 results/
 *.pt
