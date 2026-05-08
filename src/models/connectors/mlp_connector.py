@@ -8,7 +8,7 @@ Architecture:
     → visual prefix [B, 1, lm_dim]   (single image)
                  or [B, N, lm_dim]   (N images, same shared weights)
 
-Dual-image usage (v2):
+Dual-image usage (v1):
     features = torch.stack([feat1, feat2], dim=1)  # [B, 2, clip_dim]
     prefix   = connector(features)                 # [B, 2, lm_dim]
 

@@ -3,7 +3,7 @@
 # Projector (connector) remains trainable.
 # Goal: teach instruction-following and radiology report generation.
 
-experiment: stage2_lora_v2
+experiment: stage2_lora_v1
 stage: lora_instruction_finetune
 
 # ── Model ─────────────────────────────────────────────────────────────────────

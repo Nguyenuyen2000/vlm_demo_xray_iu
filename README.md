@@ -1,4 +1,4 @@
-# VLM Demo v2 — Two-Stage LoRA Training on IU X-Ray
+# VLM Demo v1 — Two-Stage LoRA Training on IU X-Ray
 
 A full training pipeline demonstrating a LLaVA-style **Vision-Language Model** on the
 [IU X-Ray dataset](https://openi.nlm.nih.gov/faq), using a realistic two-stage strategy:
@@ -123,13 +123,13 @@ data/
 
 ```bash
 # Full pipeline: preprocess → Stage 1 → Stage 2 → evaluation
-python scripts/run_demo_v2.py --data_root data/
+python scripts/run_demo_v1.py --data_root data/
 
 # Quick smoke test (overfit mode, no real data needed)
-python scripts/run_demo_v2.py --data_root data/ --quick
+python scripts/run_demo_v1.py --data_root data/ --quick
 
 # Skip steps already completed
-python scripts/run_demo_v2.py --data_root data/ --skip_preprocess --skip_stage1
+python scripts/run_demo_v1.py --data_root data/ --skip_preprocess --skip_stage1
 ```
 
 ### 3. Run stages individually
@@ -155,14 +155,14 @@ PYTHONPATH=. python src/training/stage2_lora_finetune.py \
 
 ```bash
 # Stage 2 (recommended) — dual image
-python scripts/infer_v2.py \
+python scripts/infer_v1.py \
     --img1 data/images/CXR123_IM-XXXX-1001.png \
     --img2 data/images/CXR123_IM-XXXX-2001.png \
     --stage 2 \
     --stage2_ckpt_dir checkpoints/stage2/stage2_best
 
 # Stage 1 — single image fallback
-python scripts/infer_v2.py \
+python scripts/infer_v1.py \
     --img1 data/images/CXR123_IM-XXXX-1001.png \
     --stage 1 \
     --stage1_ckpt checkpoints/stage1/stage1_best.pt
@@ -192,8 +192,8 @@ vlm_demo/
 │       └── metrics.py             # BLEU-1/4, ROUGE-L, CIDEr; run_evaluation(); compare_stages()
 └── scripts/
     ├── preprocess_xml_to_jsonl.py  # XML → JSONL with 80/10/10 split
-    ├── run_demo_v2.py              # End-to-end pipeline runner
-    └── infer_v2.py                 # CLI inference (--img1, --img2, --stage 1|2)
+    ├── run_demo_v1.py              # End-to-end pipeline runner
+    └── infer_v1.py                 # CLI inference (--img1, --img2, --stage 1|2)
 ```
 
 ---
@@ -275,7 +275,7 @@ conda env: `vlm_demo` at `/home/uyenntb/miniconda3/envs/vlm_demo/`
 
 ## Differences from v1
 
-| | v1 | v2 |
+| | v1 | v1 |
 |--|----|----|
 | LLM | Custom GPT-2 (trained from scratch) | `meta-llama/Llama-3.2-1B-Instruct` |
 | Training stages | 3 (pretrain → instruction tune → RLHF) | 2 (alignment → LoRA fine-tune) |

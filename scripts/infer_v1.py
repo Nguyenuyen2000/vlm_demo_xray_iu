@@ -1,30 +1,30 @@
 """
-Inference script (v2): generate a radiology report from two chest X-ray images.
+Inference script (v1): generate a radiology report from two chest X-ray images.
 
 Loads a Stage 2 checkpoint (projector + LoRA adapters) and runs generation
 on a pair of images supplied via CLI.
 
 Usage:
     # With Stage 2 checkpoint (projector + LoRA)
-    python scripts/infer_v2.py \\
+    python scripts/infer_v1.py \\
         --img1 data/images/CXR1_1.png \\
         --img2 data/images/CXR1_2.png \\
         --stage2_ckpt_dir checkpoints/stage2/stage2_best
 
     # Stage 1 only (no LoRA)
-    python scripts/infer_v2.py \\
+    python scripts/infer_v1.py \\
         --img1 data/images/CXR1_1.png \\
         --img2 data/images/CXR1_2.png \\
         --stage1_ckpt checkpoints/stage1/stage1_best.pt \\
         --stage 1
 
     # Single image (lateral not available — img2 will be zero-padded)
-    python scripts/infer_v2.py \\
+    python scripts/infer_v1.py \\
         --img1 data/images/CXR1_1.png \\
         --stage2_ckpt_dir checkpoints/stage2/stage2_best
 
     # Override generation parameters
-    python scripts/infer_v2.py \\
+    python scripts/infer_v1.py \\
         --img1 foo.png --img2 bar.png \\
         --stage2_ckpt_dir checkpoints/stage2/stage2_best \\
         --max_new_tokens 256 --temperature 0.8 --top_p 0.95

@@ -1,5 +1,5 @@
 """
-Dual-image PyTorch Dataset for IU X-Ray instruction-tuning (v2).
+Dual-image PyTorch Dataset for IU X-Ray instruction-tuning (v1).
 
 Loads pre-built JSONL records produced by scripts/preprocess_xml_to_jsonl.py.
 

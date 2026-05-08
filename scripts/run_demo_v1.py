@@ -1,5 +1,5 @@
 """
-End-to-end VLM demo script (v2): two-stage training on IU X-Ray.
+End-to-end VLM demo script (v1): two-stage training on IU X-Ray.
 
 Runs the complete pipeline sequentially:
   Step 0  — Preprocess XML reports → JSONL (skipped if already done)
@@ -10,16 +10,16 @@ Runs the complete pipeline sequentially:
 
 Usage:
     # Full demo (all steps)
-    python scripts/run_demo_v2.py --data_root data/
+    python scripts/run_demo_v1.py --data_root data/
 
     # Skip preprocessing if JSONL already exists
-    python scripts/run_demo_v2.py --data_root data/ --skip_preprocess
+    python scripts/run_demo_v1.py --data_root data/ --skip_preprocess
 
     # Quick smoke run: 1 epoch, small batch, overfit-batch tests only
-    python scripts/run_demo_v2.py --data_root data/ --quick
+    python scripts/run_demo_v1.py --data_root data/ --quick
 
     # Custom configs
-    python scripts/run_demo_v2.py \\
+    python scripts/run_demo_v1.py \\
         --data_root data/ \\
         --stage1_config configs/stage1_alignment.yaml \\
         --stage2_config configs/stage2_lora.yaml
@@ -237,7 +237,7 @@ def main() -> None:
         stage2_extra = ["--epochs", "1", "--batch_size", "2", "--overfit_batch"]
 
     demo_start = time.time()
-    _banner("VLM Demo v2 — IU X-Ray Two-Stage Training")
+    _banner("VLM Demo v1 — IU X-Ray Two-Stage Training")
     print(f"  data_root       : {data_root}")
     print(f"  stage1_config   : {args.stage1_config}")
     print(f"  stage2_config   : {args.stage2_config}")

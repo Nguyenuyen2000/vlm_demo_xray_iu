@@ -2,7 +2,7 @@
 # Freeze Vision Encoder + LLM. Only the MLP Projector trains.
 # Goal: align CLIP visual tokens with Llama's embedding space.
 
-experiment: stage1_alignment_v2
+experiment: stage1_alignment_v1
 stage: feature_alignment
 
 # ── Model ─────────────────────────────────────────────────────────────────────
