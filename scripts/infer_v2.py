@@ -33,6 +33,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import torch
@@ -45,14 +46,8 @@ from src.models.vlm_llama import VLMLlama, VLMLlamaConfig
 
 # ── Prompt templates ──────────────────────────────────────────────────────────
 
-DUAL_IMAGE_PROMPT = (
-    "Frontal View: <image>\nLateral View: <image>\n"
-    "Based on these chest X-rays, describe the radiological findings."
-)
-SINGLE_IMAGE_PROMPT = (
-    "Frontal View: <image>\n"
-    "Based on this chest X-ray, describe the radiological findings."
-)
+DUAL_IMAGE_PROMPT = "Analyze the provided chest X-rays (frontal and lateral) and describe the radiological findings."
+SINGLE_IMAGE_PROMPT = "Analyze the provided chest X-ray and describe the radiological findings."
 
 
 # ── Image loading ─────────────────────────────────────────────────────────────
@@ -139,45 +134,39 @@ def generate_report(
 ) -> str:
     """
     Generate a radiology report for the given image pair.
-
-    Args:
-        image1, image2 : [3, 224, 224] tensors (image2 = zeros if single-image)
-        prompt         : instruction string with <image> placeholders
-        device         : inference device
-
-    Returns:
-        Generated report string.
     """
     model.eval()
     connector_device = next(model.connector.parameters()).device
 
-    # ── Visual tokens ─────────────────────────────────────────────────────────
+    # ── 1. Visual tokens — patch tokens pooled to num_visual_tokens per image ──
     i1 = image1.unsqueeze(0).to(model.clip_encoder.device)
     i2 = image2.unsqueeze(0).to(model.clip_encoder.device)
-    feat1 = model.clip_encoder(i1)
-    feat2 = model.clip_encoder(i2)
-    stacked       = torch.stack([feat1, feat2], dim=1).to(connector_device)
-    visual_tokens = model.connector(stacked)   # [1, 2, D]
+    feat1 = model.clip_encoder.encode_patches(i1)              # [1, 49, 512]
+    feat2 = model.clip_encoder.encode_patches(i2)              # [1, 49, 512]
+    feat1 = model._pool_patches(feat1)                         # [1, 16, 512]
+    feat2 = model._pool_patches(feat2)                         # [1, 16, 512]
+    stacked       = torch.cat([feat1, feat2], dim=1).to(connector_device)  # [1, 32, 512]
+    visual_tokens = model.connector(stacked)                   # [1, 32, D]
 
-    # ── Tokenise prompt ───────────────────────────────────────────────────────
+    # ── 2. Tokenise prompt ────────────────────────────────────────────────────
     enc       = tokenizer(prompt, return_tensors="pt", add_special_tokens=True)
     input_ids = enc["input_ids"].to(connector_device)
     attn_mask = enc["attention_mask"].to(connector_device)
 
-    # ── Build inputs_embeds ───────────────────────────────────────────────────
-    embed_fn = (
-        model.llm.base_model.model.model.embed_tokens
-        if model._lora_applied
-        else model.llm.model.embed_tokens
+    # ── Create inputs_embeds ────────────────────
+    inputs_embeds, full_attn = model._inject_visual_tokens(
+        input_ids=input_ids,
+        attention_mask=attn_mask,
+        visual_tokens=visual_tokens,
+        num_images=None
     )
-    tok_emb       = embed_fn(input_ids).to(visual_tokens.dtype)
-    inputs_embeds = torch.cat([visual_tokens, tok_emb], dim=1)
 
-    vis_mask   = torch.ones(1, visual_tokens.shape[1],
-                            device=connector_device, dtype=torch.long)
-    full_attn  = torch.cat([vis_mask, attn_mask], dim=1)
+    # ── Determine EOS token ───────────────────────────────────
+    eos_token_id = tokenizer.eos_token_id
+    if "<|eot_id|>" in tokenizer.vocab:
+        eos_token_id = tokenizer.vocab["<|eot_id|>"]
 
-    # ── Generate ──────────────────────────────────────────────────────────────
+    # ── Generate response ──────────────────────────────
     out_ids = model.llm.generate(
         inputs_embeds=inputs_embeds,
         attention_mask=full_attn,
@@ -185,11 +174,53 @@ def generate_report(
         do_sample=(temperature > 0),
         temperature=temperature if temperature > 0 else 1.0,
         top_p=top_p,
-        pad_token_id=tokenizer.eos_token_id,
-        eos_token_id=tokenizer.eos_token_id,
+        pad_token_id=tokenizer.pad_token_id,
+        eos_token_id=eos_token_id,
+        repetition_penalty=1.2,
+        no_repeat_ngram_size=3,
     )
-    new_ids = out_ids[0][inputs_embeds.shape[1]:]
-    return tokenizer.decode(new_ids, skip_special_tokens=True)
+    
+    prefix_length = inputs_embeds.shape[1]
+    # When inputs_embeds is used, generate() returns only the newly generated
+    # token IDs — the input is not echoed back as token IDs.
+    # Do NOT slice by prefix_length; decode the full output directly.
+    return tokenizer.decode(out_ids[0], skip_special_tokens=True)
+
+
+# ── Ground-truth lookup ───────────────────────────────────────────────────────
+
+def find_groundtruth(jsonl_path: str, img1: str, img2: str | None) -> str | None:
+    """
+    Search a JSONL file for a record whose image paths match the given inputs.
+    Matching is done on the resolved absolute paths (or basenames as fallback).
+    Returns the 'output' field (ground truth report) if found, else None.
+    """
+    p1 = Path(img1).resolve()
+    p2 = Path(img2).resolve() if img2 else None
+
+    try:
+        with open(jsonl_path) as f:
+            records = [json.loads(line) for line in f if line.strip()]
+    except FileNotFoundError:
+        print(f"[infer] WARNING: JSONL file not found: {jsonl_path}")
+        return None
+
+    for rec in records:
+        r1 = Path(rec.get("image1_path", "")).resolve()
+        r2_raw = rec.get("image2_path")
+        r2 = Path(r2_raw).resolve() if r2_raw else None
+
+        # Match on resolved absolute path; fall back to basename comparison
+        match1 = (r1 == p1) or (r1.name == p1.name)
+        if p2 is not None:
+            match2 = r2 is not None and ((r2 == p2) or (r2.name == p2.name))
+        else:
+            match2 = True  # single-image mode — ignore img2
+
+        if match1 and match2:
+            return rec.get("output")
+
+    return None
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -217,9 +248,13 @@ def main() -> None:
     parser.add_argument("--lm_name", type=str,
                         default="meta-llama/Llama-3.2-1B-Instruct")
     # Generation
-    parser.add_argument("--max_new_tokens", type=int,   default=128)
+    parser.add_argument("--max_new_tokens", type=int,   default=256)
     parser.add_argument("--temperature",    type=float, default=0.7)
     parser.add_argument("--top_p",          type=float, default=0.9)
+    # Ground truth lookup
+    parser.add_argument("--jsonl", type=str, default=None,
+                        help="Path to a JSONL file (e.g. data/instruction_test.jsonl) "
+                             "used to look up the ground-truth report for the given images.")
     args = parser.parse_args()
 
     device    = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -248,6 +283,29 @@ def main() -> None:
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    # ── Input Prompt ─────────────────────────────────────────────────────────────
+    # Must match the training prompt in iu_xray_dual.py exactly.
+    user_text = "Analyze the provided chest X-rays and describe the radiological findings."
+    chat_messages = [
+        {"role": "system", "content": "You are a helpful and precise radiology assistant."},
+        {"role": "user", "content": user_text}
+    ]
+
+    try:
+        prompt = tokenizer.apply_chat_template(
+            chat_messages,
+            tokenize=False,
+            add_generation_prompt=True
+        )
+    except Exception:
+        prompt = (
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+            "You are a helpful and precise radiology assistant.<|eot_id|>"
+            "<|start_header_id|>user<|end_header_id|>\n\n"
+            f"{user_text}<|eot_id|>"
+            "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        )
+
     # ── Model ─────────────────────────────────────────────────────────────────
     if args.stage == 1:
         print(f"[infer] Loading Stage 1 model from {args.stage1_ckpt}")
@@ -272,6 +330,14 @@ def main() -> None:
         temperature=args.temperature,
         top_p=args.top_p,
     )
+
+    if args.jsonl:
+        groundtruth = find_groundtruth(args.jsonl, args.img1, args.img2)
+        if groundtruth:
+            print(f"\nGround Truth:\n  {groundtruth}")
+        else:
+            print("\n[infer] Ground truth not found for the given image paths in the JSONL file.")
+        print("-" * 60)
 
     print(f"\nGenerated Report:\n  {report}")
     print("-" * 60)

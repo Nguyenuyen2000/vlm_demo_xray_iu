@@ -1,214 +1,285 @@
-# VLM Demo — 3-Stage Training on IU X-Ray
+# VLM Demo v2 — Two-Stage LoRA Training on IU X-Ray
 
-A self-contained demonstration of the three canonical Vision-Language Model (VLM) training stages using the IU X-Ray radiology dataset.
+A full training pipeline demonstrating a LLaVA-style **Vision-Language Model** on the
+[IU X-Ray dataset](https://openi.nlm.nih.gov/faq), using a realistic two-stage strategy:
 
-```
-Stage 1 → Pretraining       (visual-language alignment from scratch)
-Stage 2 → Instruction Tuning (instruction-following fine-tuning)
-Stage 3 → Alignment Tuning   (RLHF / PPO with a learned reward model)
-```
+| Stage | What trains | What freezes |
+|-------|-------------|--------------|
+| **Stage 1 — Feature Alignment** | MLP Projector only | CLIP encoder + Llama LLM |
+| **Stage 2 — LoRA Fine-tuning** | MLP Projector + LoRA adapters on LLM | CLIP encoder (base LLM weights frozen) |
 
 ---
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│                      VLMModel                           │
-│                                                         │
-│  ┌───────────────┐    ┌──────────────┐                  │
-│  │  CLIP ViT-B/32│ →  │  Connector   │                  │
-│  │  (frozen)     │    │  ┌─────────┐ │                  │
-│  │               │    │  │   MLP   │ │  → visual prefix │
-│  │  [B, 512]     │    │  └─────────┘ │    [B, P, 768]   │
-│  └───────────────┘    │  ┌─────────┐ │                  │
-│                        │  │Q-Former │ │                  │
-│                        │  └─────────┘ │                  │
-│                        └──────────────┘                  │
-│                               ↓                          │
-│                  ┌────────────────────────┐              │
-│                  │  Language Decoder      │              │
-│                  │  GPT-2 style           │              │
-│                  │  12 layers × 768 dim   │              │
-│                  │  (trained from scratch)│              │
-│                  │  → logits [B, T, V]    │              │
-│                  └────────────────────────┘              │
-└─────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────┐
+│  Input: frontal X-ray + lateral X-ray (+ instruction text)  │
+└──────────────────────────┬──────────────────────────────────┘
+                           │
+              ┌────────────▼────────────┐
+              │   CLIP ViT-B/32          │  ← always frozen
+              │   (openai/clip)          │    512-dim features
+              └────────────┬────────────┘
+                           │  2 × [B, 512]  (frontal & lateral)
+              ┌────────────▼────────────┐
+              │   MLP Projector          │  ← trains in both stages
+              │   512 → 2048, 2 layers   │    shared weights for both images
+              └────────────┬────────────┘
+                           │  2 × [B, 1, 2048] → prepended as visual prefix
+              ┌────────────▼────────────┐
+              │   Llama-3.2-1B-Instruct  │  ← Stage 1: fully frozen
+              │   (meta-llama)           │    Stage 2: LoRA on 7 linear types
+              └────────────┬────────────┘
+                           │
+              ┌────────────▼────────────┐
+              │   Generated Report       │
+              └─────────────────────────┘
 ```
 
-| Component | Details |
+**LoRA targets (Stage 2):** `q_proj`, `k_proj`, `v_proj`, `o_proj`,
+`gate_proj`, `up_proj`, `down_proj` — rank 16, α 32.
+
+---
+
+## Dataset — IU X-Ray
+
+The **Indiana University Chest X-Ray Collection** (IU X-Ray) is a public radiology dataset released by Indiana University in collaboration with the NLM Open-i project.
+
+| Property | Value |
 |---|---|
-| Vision Encoder | CLIP ViT-B/32 — **frozen** throughout |
-| Connector (default) | 2-layer MLP → 1 visual prefix token |
-| Connector (optional) | Q-Former (BLIP-2 style) → 8 query tokens |
-| Language Decoder | Custom GPT-2 style, ~117M params |
-| Dataset | IU X-Ray (~3,955 reports, ~7,470 images) |
-| Hardware target | RTX 3060 Ti 8GB + RTX 3060 12GB |
+| Reports | ~3,955 radiology reports |
+| Images | ~7,470 chest X-ray PNGs (frontal PA + lateral) |
+| Format | PNG images + XML reports (findings & impression) |
+| Split used | 80% train / 10% val / 10% test (stratified by patient) |
+| Image size | Variable; resized to 224×224 at load time |
+| Source | [https://openi.nlm.nih.gov](https://openi.nlm.nih.gov) |
+
+**Report structure (XML):**
+- `<AbstractText Label="FINDINGS">` — detailed radiological observations
+- `<AbstractText Label="IMPRESSION">` — concise clinical summary
+- `<parentImage id="...">` — links report to one or more image IDs
+
+Each sample in the processed JSONL:
+```json
+{
+  "uid": "2",
+  "image1_path": "data/images/CXR2_IM-0652-1001.png",
+  "image2_path": "data/images/CXR2_IM-0652-2001.png",
+  "num_images": 2,
+  "instruction": "Frontal View: <image>\nLateral View: <image>\nDescribe the findings in this chest X-ray.",
+  "output": "The heart size is normal. ..."
+}
+```
+
+Missing lateral views → `image2_path: null` → zero-padded CLIP feature at runtime.
 
 ---
 
 ## Quickstart
 
-### 1. Install dependencies
+### 0. Prerequisites
+
 ```bash
+# Install dependencies
 pip install -r requirements.txt
+
+# Log in to HuggingFace (required for gated Llama model)
+huggingface-cli login
 ```
 
-### 2. Download IU X-Ray dataset
-Go to [https://openi.nlm.nih.gov/faq](https://openi.nlm.nih.gov/faq) and download:
-- `NLMCXR_png.tgz` → extract to `data/images/`
-- `NLMCXR_reports.tgz` → extract to `data/reports/`
+### 1. Download IU X-Ray dataset
 
-Expected structure:
+**Option A — direct download (recommended):**
+```bash
+mkdir -p data/images data/ecgen-radiology
+
+# Download archives
+wget -P data/ https://openi.nlm.nih.gov/imgs/collections/NLMCXR_png.tgz
+wget -P data/ https://openi.nlm.nih.gov/imgs/collections/NLMCXR_reports.tgz
+
+# Extract
+tar -xzf data/NLMCXR_png.tgz     -C data/images/          --strip-components=1
+tar -xzf data/NLMCXR_reports.tgz -C data/ecgen-radiology/  --strip-components=1
+```
+
+**Option B — Kaggle CLI** (mirror, no registration required):
+```bash
+pip install kaggle          # if not already installed
+kaggle datasets download -d raddar/chest-xrays-indiana-university -p data/
+unzip data/chest-xrays-indiana-university.zip -d data/
+```
+
+> **Note:** The official OpenI site may require a free account. If `wget` returns 403, use Option B or download manually from [https://openi.nlm.nih.gov/faq](https://openi.nlm.nih.gov/faq).
+
+Expected structure after extraction:
 ```
 data/
-  images/   CXR1_1_IM-0001-3001.png  ...
-  reports/  1.xml  2.xml  ...
+  images/           CXR1_1_IM-0001-3001.png  CXR1_2_IM-0001-3001.png  ...
+  ecgen-radiology/  1.xml  2.xml  3955.xml   ...
 ```
 
-### 3. Run the full demo (all 3 stages)
+### 2. End-to-end demo (one command)
+
 ```bash
-python scripts/run_demo.py --data_root data/
+# Full pipeline: preprocess → Stage 1 → Stage 2 → evaluation
+python scripts/run_demo_v2.py --data_root data/
+
+# Quick smoke test (overfit mode, no real data needed)
+python scripts/run_demo_v2.py --data_root data/ --quick
+
+# Skip steps already completed
+python scripts/run_demo_v2.py --data_root data/ --skip_preprocess --skip_stage1
 ```
 
-For a fast smoke-test (small model, 3 epochs):
+### 3. Run stages individually
+
 ```bash
-python scripts/run_demo.py --data_root data/ --quick
+# Step 0: Preprocess XML → JSONL
+python scripts/preprocess_xml_to_jsonl.py \
+    --xml_dir data/ecgen-radiology \
+    --image_dir data/images \
+    --output_dir data/processed
+
+# Step 1: Feature Alignment (trains projector only, ~3 epochs)
+PYTHONPATH=. python src/training/stage1_alignment.py \
+    --config configs/stage1_alignment.yaml
+
+# Step 2: LoRA Fine-tuning (trains projector + LoRA, ~5 epochs)
+PYTHONPATH=. python src/training/stage2_lora_finetune.py \
+    --config configs/stage2_lora.yaml \
+    --stage1_checkpoint checkpoints/stage1/stage1_best.pt
 ```
 
-With Q-Former connector instead of MLP:
+### 4. Inference on a new X-ray
+
 ```bash
-python scripts/run_demo.py --data_root data/ --connector qformer
-```
+# Stage 2 (recommended) — dual image
+python scripts/infer_v2.py \
+    --img1 data/images/CXR123_IM-XXXX-1001.png \
+    --img2 data/images/CXR123_IM-XXXX-2001.png \
+    --stage 2 \
+    --stage2_ckpt_dir checkpoints/stage2/stage2_best
 
-### 4. Run stages individually
-
-**Stage 1 — Pretrain:**
-```bash
-python -m src.training.pretrain --config configs/pretrain.yaml
-```
-
-**Stage 2 — Instruction Tuning:**
-```bash
-# Build instruction JSONL files first
-python -m src.data.instruction_dataset --data_root data/ --output_dir data/
-
-# Then train
-python -m src.training.instruction_tune --config configs/instruction_tune.yaml
-```
-
-**Stage 3 — Alignment (RLHF/PPO):**
-```bash
-# Generate preference pairs
-python -m src.data.preference_dataset \
-    --checkpoint checkpoints/instruction/best.pt \
-    --data_root data/ --output data/preference_pairs.jsonl
-
-# Train reward model
-python -m src.training.train_reward_model \
-    --preference_jsonl data/preference_pairs.jsonl
-
-# PPO alignment
-python -m src.training.ppo_train --config configs/ppo.yaml
-```
-
-### 5. Run inference
-```bash
-python scripts/infer.py \
-    --checkpoint checkpoints/ppo/final.pt \
-    --image data/images/CXR1_1_IM-0001-3001.png
-```
-
-### 6. Evaluate alignment (Stage 2 vs Stage 3)
-```bash
-python scripts/evaluate_alignment.py \
-    --stage2_ckpt checkpoints/instruction/best.pt \
-    --stage3_ckpt checkpoints/ppo/final.pt \
-    --reward_ckpt  checkpoints/reward_model/best.pt \
-    --data_root    data/
+# Stage 1 — single image fallback
+python scripts/infer_v2.py \
+    --img1 data/images/CXR123_IM-XXXX-1001.png \
+    --stage 1 \
+    --stage1_ckpt checkpoints/stage1/stage1_best.pt
 ```
 
 ---
 
-## Training Stage Details
-
-### Stage 1 — Pretraining
-- **Objective**: Align CLIP visual features with the language decoder
-- **Frozen**: CLIP encoder (ViT-B/32)
-- **Trained**: Connector + Language Decoder (from scratch)
-- **Loss**: Teacher-forcing cross-entropy on report tokens
-- **Mixed precision**: fp16 via `torch.cuda.amp`
-- **Target**: BLEU-4 > 0.05 on test set
-
-### Stage 2 — Instruction Tuning
-- **Objective**: Teach the model to follow instructions like *"Describe the findings in this X-ray."*
-- **Input format**: `[CLS] instruction [SEP] response [SEP]`
-- **Loss**: Cross-entropy computed only on response tokens (instruction-masked)
-- **7 instruction templates** applied randomly
-- **Optional**: LoRA adapters (`--use_lora`)
-- **Target**: BLEU-4 ≥ 20% improvement over Stage 1
-
-### Stage 3 — Alignment Tuning (RLHF/PPO)
-- **Preference pairs**: Generated by running Stage 2 with two temperatures; scored with rule-based quality metrics (length, medical keyword coverage, uniqueness)
-- **Reward model**: Vision-language classifier trained on chosen/rejected pairs (Bradley-Terry loss)
-- **PPO**: REINFORCE + KL penalty (β=0.1) to prevent reward hacking
-- **Target**: Win-rate > 55% vs Stage 2 baseline
-
----
-
-## File Structure
+## Project Structure
 
 ```
 vlm_demo/
 ├── configs/
-│   ├── pretrain.yaml
-│   ├── instruction_tune.yaml
-│   └── ppo.yaml
+│   ├── stage1_alignment.yaml      # Stage 1 hyperparams (lr=1e-3, epochs=3)
+│   └── stage2_lora.yaml           # Stage 2 hyperparams (lr=2e-4, rank=16, epochs=5)
 ├── src/
 │   ├── data/
-│   │   ├── iu_xray.py              # base dataset loader
-│   │   ├── instruction_dataset.py  # instruction-format wrapping
-│   │   └── preference_dataset.py   # chosen/rejected pairs for RLHF
+│   │   └── iu_xray_dual.py        # Dual-image Dataset + build_dual_dataloaders()
 │   ├── models/
-│   │   ├── clip_encoder.py         # frozen CLIP wrapper + disk cache
-│   │   ├── language_decoder.py     # custom GPT-2-style decoder
-│   │   ├── vlm.py                  # VLMModel (full assembly)
-│   │   ├── reward_model.py         # pairwise reward model
+│   │   ├── clip_encoder.py        # CLIP ViT-B/32 wrapper (fp32 on CPU, fp16 on CUDA)
+│   │   ├── vlm_llama.py           # VLMLlama: CLIP + MLP + Llama; freeze/LoRA helpers
 │   │   └── connectors/
-│   │       ├── mlp_connector.py    # 2-layer MLP projection
-│   │       └── qformer_connector.py # BLIP-2 style Q-Former
+│   │       └── mlp_connector.py   # 2-layer MLP, shared weights, 512→2048
 │   ├── training/
-│   │   ├── pretrain.py
-│   │   ├── instruction_tune.py
-│   │   ├── train_reward_model.py
-│   │   └── ppo_train.py
+│   │   ├── stage1_alignment.py    # Stage 1 loop: masked CE, warmup+cosine, bf16
+│   │   └── stage2_lora_finetune.py # Stage 2 loop: two param groups, BLEU/ROUGE val
 │   └── evaluation/
-│       └── metrics.py              # BLEU, CIDEr, ROUGE-L
-├── scripts/
-│   ├── run_demo.py                 # end-to-end demo
-│   ├── evaluate_alignment.py       # Stage 2 vs Stage 3 comparison
-│   └── infer.py                    # inference on a single image
-├── data/                           # (gitignored) raw + processed
-├── checkpoints/                    # (gitignored) model checkpoints
-└── requirements.txt
+│       └── metrics.py             # BLEU-1/4, ROUGE-L, CIDEr; run_evaluation(); compare_stages()
+└── scripts/
+    ├── preprocess_xml_to_jsonl.py  # XML → JSONL with 80/10/10 split
+    ├── run_demo_v2.py              # End-to-end pipeline runner
+    └── infer_v2.py                 # CLI inference (--img1, --img2, --stage 1|2)
 ```
 
 ---
 
-## Success Criteria
+## Training Configs
 
-| Stage | Metric | Target |
-|---|---|---|
-| Stage 1 (Pretrain) | BLEU-4 on test | > 0.05 |
-| Stage 2 (Instruction) | BLEU-4 improvement over Stage 1 | ≥ 20% |
-| Stage 3 (Alignment) | Win-rate vs Stage 2 | > 55% |
-| Reward model | Validation accuracy | > 65% |
+### Stage 1 — Feature Alignment (`configs/stage1_alignment.yaml`)
+
+| Parameter | Value |
+|-----------|-------|
+| Learning rate | `1e-3` |
+| Epochs | `3` |
+| Batch size | `8` |
+| Scheduler | Linear warmup (10%) → Cosine decay |
+| Precision | `bf16` (fp16 fallback, fp32 CPU) |
+| Gradient checkpointing | Yes |
+| Trainable params | MLP Projector only |
+
+### Stage 2 — LoRA Fine-tuning (`configs/stage2_lora.yaml`)
+
+| Parameter | Value |
+|-----------|-------|
+| Learning rate (connector) | `2e-4` |
+| Learning rate (LoRA) | `1e-4` (× 0.5) |
+| Epochs | `5` |
+| Batch size | `4` |
+| LoRA rank | `16` |
+| LoRA alpha | `32` |
+| LoRA dropout | `0.05` |
+| LoRA targets | all 7 linear layer types |
+| Trainable params | MLP Projector + LoRA adapters |
 
 ---
 
-## Hardware Notes
+## Checkpoints
 
-- All stages run on a single GPU (tested on RTX 3060 Ti 8GB with fp16 + batch_size=8)
-- For PPO (Stage 3), use batch_size=4 to stay within 8GB VRAM
-- Enable `gradient_checkpointing: true` in configs if you encounter OOM errors
-- Use `--quick` flag for fast iteration (reduces epochs and model size)
+| File | Saved by | Contents |
+|------|----------|----------|
+| `checkpoints/stage1/stage1_best.pt` | Stage 1 | Full `VLMLlama` state dict |
+| `checkpoints/stage2/stage2_best/connector.pt` | Stage 2 | Projector weights only |
+| `checkpoints/stage2/stage2_best/lora_adapters/` | Stage 2 | PEFT `save_pretrained` format |
+| `checkpoints/stage2/stage2_best/train_config.json` | Stage 2 | Hyperparams snapshot |
+
+---
+
+## Key Design Decisions
+
+**Dual-image fusion** — Both CLIP features are projected independently through the
+shared MLP connector, then prepended as a 2-token visual prefix to the LLM input.
+No cross-image attention; the LLM learns to fuse views implicitly.
+
+**Missing lateral view** — Zero tensor is passed as the CLIP feature. This produces
+a near-zero visual token that signals an absent view rather than injecting noise.
+
+**Masked CE loss** — Loss is computed only on response tokens (`response_mask`).
+Instruction prefix tokens are masked out to prevent the model from memorising prompts.
+
+**LoRA application order** — `freeze_llm()` → `load_connector()` → `apply_lora()` →
+`unfreeze_connector()`. Reversing this order can corrupt base-weight gradient state.
+
+---
+
+## Environment
+
+```
+Python ≥ 3.10
+PyTorch ≥ 2.0
+transformers ≥ 4.38
+peft ≥ 0.9
+accelerate ≥ 0.27
+openai-clip (from GitHub)
+pycocoevalcap ≥ 1.2
+```
+
+Tested on: NVIDIA RTX 3060 Ti (8 GB) + RTX 3060 (12 GB).  
+conda env: `vlm_demo` at `/home/uyenntb/miniconda3/envs/vlm_demo/`
+
+---
+
+## Differences from v1
+
+| | v1 | v2 |
+|--|----|----|
+| LLM | Custom GPT-2 (trained from scratch) | `meta-llama/Llama-3.2-1B-Instruct` |
+| Training stages | 3 (pretrain → instruction tune → RLHF) | 2 (alignment → LoRA fine-tune) |
+| Images per sample | 1 | 2 (frontal + lateral) |
+| Parameter efficiency | Full fine-tune | LoRA (rank 16) |
+| Instruction format | Simple template | `<image>` placeholders inline |
+| Alignment | PPO reward model | N/A (LoRA instruction tuning) |

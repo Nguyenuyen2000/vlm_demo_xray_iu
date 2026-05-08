@@ -9,15 +9,16 @@ stage: feature_alignment
 lm_name: meta-llama/Llama-3.2-1B-Instruct
 connector_type: mlp
 num_images: 2           # frontal + lateral per sample
+num_visual_tokens: 16   # patch tokens per image after spatial pooling (49 → 16)
 
 # Freeze flags (Stage 1: only projector trains)
 freeze_vision_encoder: true
 freeze_llm: true
 
 # ── Data ──────────────────────────────────────────────────────────────────────
-data_root: data/
-jsonl_dir: data/        # pre-built JSONL from preprocess_xml_to_jsonl.py
-batch_size: 8
+data_root: /media/safe_nas_storage/01_Development/D4/00_Personal/uyenntb/04_VLM_demo/data
+jsonl_dir: /media/safe_nas_storage/01_Development/D4/00_Personal/uyenntb/04_VLM_demo/data        # pre-built JSONL from preprocess_xml_to_jsonl.py
+batch_size: 2
 num_workers: 4
 image_size: 224
 seed: 42
@@ -30,8 +31,9 @@ warmup_steps: 100
 max_grad_norm: 1.0
 
 # Mixed precision: "bf16" recommended for Llama on Ampere+; "fp16" fallback
-precision: bf16         # "bf16" | "fp16" | "fp32"
+precision: bf16
 gradient_checkpointing: true
+gradient_accumulation_steps: 4  # effective batch size = batch_size × accum_steps = 8
 
 # ── Schedule ──────────────────────────────────────────────────────────────────
 epochs: 3
@@ -43,7 +45,7 @@ checkpoint_dir: checkpoints/stage1/
 best_metric: val_loss   # save best by validation loss
 
 # ── Generation (used during validation sample display) ────────────────────────
-max_new_tokens: 128
+max_new_tokens: 256
 temperature: 0.7
 top_p: 0.9
 

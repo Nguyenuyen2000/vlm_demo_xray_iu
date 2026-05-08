@@ -31,6 +31,7 @@ import yaml
 from torch.cuda.amp import GradScaler
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
+from transformers import AutoTokenizer
 
 from src.data.iu_xray_dual import build_dual_dataloaders
 from src.models.vlm_llama import VLMLlama, VLMLlamaConfig
@@ -63,6 +64,7 @@ def masked_ce_loss(
     logits: torch.Tensor,
     input_ids: torch.Tensor,
     response_mask: torch.Tensor,
+    pad_token_id: int,
 ) -> torch.Tensor:
     """
     Cross-entropy loss on response tokens only (instruction-masked).
@@ -74,6 +76,9 @@ def masked_ce_loss(
     shift_logits = logits[:, :-1, :].contiguous()          # [B, T-1, V]
     shift_labels = input_ids[:, 1:].contiguous()           # [B, T-1]
     shift_mask   = response_mask[:, 1:].contiguous()       # [B, T-1]  (shifted too)
+
+    valid_token_mask = (shift_labels != pad_token_id)
+    shift_mask = shift_mask.bool() & valid_token_mask
 
     loss = nn.functional.cross_entropy(
         shift_logits.view(-1, shift_logits.size(-1)),
@@ -113,6 +118,7 @@ def validate(
     device: torch.device,
     cfg: dict,
     autocast_ctx,
+    pad_token_id: int,
     max_batches: int = 40,
 ) -> dict[str, float]:
     model.eval()
@@ -132,7 +138,7 @@ def validate(
 
         with autocast_ctx:
             logits = model(image1, image2, input_ids, attention_mask, num_images)
-            loss   = masked_ce_loss(logits, input_ids, response_mask)
+            loss   = masked_ce_loss(logits, input_ids, response_mask, pad_token_id)
 
         total_loss += loss.item()
         n_batches  += 1
@@ -152,6 +158,11 @@ def train(cfg: dict) -> None:
     autocast_ctx, scaler = get_autocast(precision)
     print(f"[Stage 1] device={device}  precision={precision}")
 
+    tokenizer = AutoTokenizer.from_pretrained(cfg["lm_name"])
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    pad_token_id = tokenizer.pad_token_id
+
     # ── Data ──────────────────────────────────────────────────────────────────
     jsonl_dir = Path(cfg.get("jsonl_dir", cfg["data_root"]))
     train_loader, val_loader, _ = build_dual_dataloaders(
@@ -168,6 +179,7 @@ def train(cfg: dict) -> None:
     vlm_cfg = VLMLlamaConfig(
         lm_name=cfg["lm_name"],
         num_images=cfg.get("num_images", 2),
+        num_visual_tokens=cfg.get("num_visual_tokens", 16),
         dropout=cfg.get("dropout", 0.0),
     )
     model = VLMLlama(vlm_cfg, device=str(device))
@@ -210,7 +222,7 @@ def train(cfg: dict) -> None:
     # ── Overfit-batch test ────────────────────────────────────────────────────
     if cfg.get("overfit_batch", False):
         _overfit_test(model, train_loader, optimizer, scaler, autocast_ctx,
-                      device, cfg)
+                      device, cfg, pad_token_id)
         return
 
     # ── Full training ─────────────────────────────────────────────────────────
@@ -218,11 +230,13 @@ def train(cfg: dict) -> None:
     global_step    = 0
     log_every      = cfg.get("log_every", 20)
     max_grad_norm  = float(cfg.get("max_grad_norm", 1.0))
+    accum_steps    = int(cfg.get("gradient_accumulation_steps", 1))
 
     for epoch in range(1, cfg["epochs"] + 1):
         model.train()
         epoch_loss  = 0.0
         epoch_start = time.time()
+        optimizer.zero_grad()
 
         for step, batch in enumerate(train_loader, 1):
             image1         = batch["image1"].to(device)
@@ -232,37 +246,41 @@ def train(cfg: dict) -> None:
             response_mask  = batch["response_mask"].to(device)
             num_images     = batch["num_images"].to(device)
 
-            optimizer.zero_grad()
-
             with autocast_ctx:
                 logits = model(image1, image2, input_ids, attention_mask, num_images)
-                loss   = masked_ce_loss(logits, input_ids, response_mask)
+                loss   = masked_ce_loss(logits, input_ids, response_mask, pad_token_id=pad_token_id)
+                loss   = loss / accum_steps  # scale for accumulation
 
             if scaler is not None:
                 scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-                scaler.step(optimizer)
-                scaler.update()
             else:
                 loss.backward()
-                nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-                optimizer.step()
 
-            scheduler.step()
-            global_step += 1
-            epoch_loss  += loss.item()
+            if step % accum_steps == 0 or step == len(train_loader):
+                if scaler is not None:
+                    scaler.unscale_(optimizer)
+                    nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+                    optimizer.step()
+                optimizer.zero_grad()
+                scheduler.step()
+                global_step += 1
 
-            if global_step % log_every == 0:
+            epoch_loss += loss.item() * accum_steps  # un-scale for logging
+
+            if global_step % log_every == 0 and step % accum_steps == 0:
                 lr = optimizer.param_groups[0]["lr"]
                 print(
                     f"  [epoch {epoch}  step {global_step:>6}]  "
-                    f"loss={loss.item():.4f}  lr={lr:.2e}"
+                    f"loss={loss.item()*accum_steps:.4f}  lr={lr:.2e}"
                 )
 
         # ── End-of-epoch validation ───────────────────────────────────────────
         avg_train_loss = epoch_loss / max(step, 1)
-        val_metrics    = validate(model, val_loader, device, cfg, autocast_ctx)
+        val_metrics    = validate(model, val_loader, device, cfg, autocast_ctx, pad_token_id)
         val_loss       = val_metrics["val_loss"]
         elapsed        = time.time() - epoch_start
 
@@ -297,6 +315,7 @@ def _overfit_test(
     autocast_ctx,
     device: torch.device,
     cfg: dict,
+    pad_token_id: int,
 ) -> None:
     """
     Run a single-batch overfit test to verify the training setup.
@@ -326,7 +345,7 @@ def _overfit_test(
 
         with autocast_ctx:
             logits = model(image1, image2, input_ids, attention_mask, num_images)
-            loss   = masked_ce_loss(logits, input_ids, response_mask)
+            loss   = masked_ce_loss(logits, input_ids, response_mask, pad_token_id)
 
         if scaler is not None:
             scaler.scale(loss).backward()

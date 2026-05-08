@@ -25,6 +25,8 @@ except ImportError as exc:
 
 # Output dimension for ViT-B/32
 CLIP_DIM = 512
+# Number of spatial patch tokens for ViT-B/32 (7×7 grid)
+NUM_PATCHES = 49
 
 
 class CLIPEncoder(nn.Module):
@@ -141,6 +143,61 @@ class CLIPEncoder(nn.Module):
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         """Forward pass — same as encode(); images already CLIP-normalised."""
         return self.encode(images)
+
+    @torch.no_grad()
+    def encode_patches(self, images: torch.Tensor) -> torch.Tensor:
+        """
+        Extract per-patch spatial features from CLIP ViT, bypassing the CLS pooling.
+
+        Instead of returning the single pooled CLS vector [B, 512], returns all
+        spatial patch tokens [B, num_patches, clip_dim] (e.g. [B, 49, 512] for ViT-B/32).
+        This preserves spatial/regional information critical for radiology finding detection.
+
+        Args:
+            images: Float tensor [B, 3, 224, 224] (CLIP-normalised)
+
+        Returns:
+            patch_features: Float tensor [B, num_patches, clip_dim]  L2-normalised per patch
+        """
+        images = images.to(self.device)
+        v = self.visual
+
+        if self.device != "cpu" and str(self.device) != "cpu":
+            images = images.half() if images.dtype != torch.float16 else images
+        else:
+            images = images.float()
+
+        # Patch embedding: conv → [B, width, grid, grid]
+        x = v.conv1(images)
+        x = x.reshape(x.shape[0], x.shape[1], -1)   # [B, width, grid²]
+        x = x.permute(0, 2, 1)                        # [B, grid², width]
+
+        # Prepend CLS token
+        cls = v.class_embedding.to(dtype=x.dtype, device=x.device)
+        cls = cls.unsqueeze(0).unsqueeze(0).expand(x.shape[0], 1, -1)
+        x = torch.cat([cls, x], dim=1)                # [B, 1+grid², width]
+
+        # Positional embedding + pre-norm
+        x = x + v.positional_embedding.to(x.dtype)
+        x = v.ln_pre(x)
+
+        # Transformer (expects [T, B, width])
+        x = x.permute(1, 0, 2)
+        x = v.transformer(x)
+        x = x.permute(1, 0, 2)                        # [B, T, width]
+
+        # Skip CLS (index 0), keep patch tokens
+        patch_tokens = x[:, 1:, :]                    # [B, grid², width]
+
+        # Apply layer norm and project to output dim (same as CLS path)
+        patch_tokens = v.ln_post(patch_tokens)
+        if v.proj is not None:
+            patch_tokens = patch_tokens @ v.proj      # [B, grid², clip_dim]
+
+        patch_tokens = patch_tokens.float()
+        # L2-normalise each patch token independently
+        patch_tokens = patch_tokens / patch_tokens.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+        return patch_tokens
 
 
 # ── Cached feature dataset (for fast training after caching) ──────────────────

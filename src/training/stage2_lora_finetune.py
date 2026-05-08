@@ -64,11 +64,15 @@ def masked_ce_loss(
     logits: torch.Tensor,
     input_ids: torch.Tensor,
     response_mask: torch.Tensor,
+    pad_token_id: int,
 ) -> torch.Tensor:
     """Cross-entropy on response tokens only (shifted for next-token prediction)."""
     shift_logits = logits[:, :-1, :].contiguous()
     shift_labels = input_ids[:, 1:].contiguous()
     shift_mask   = response_mask[:, 1:].contiguous()
+
+    valid_token_mask = (shift_labels != pad_token_id)
+    shift_mask = shift_mask & valid_token_mask
 
     loss = nn.functional.cross_entropy(
         shift_logits.view(-1, shift_logits.size(-1)),
@@ -114,58 +118,73 @@ def generate_batch(
     image1     = batch["image1"].to(device)
     image2     = batch["image2"].to(device)
     input_ids  = batch["input_ids"].to(device)
+    attn_mask  = batch["attention_mask"].to(device)
     resp_mask  = batch["response_mask"]          # [B, T]  on CPU is fine
 
     # Decode reference: take only response-masked tokens
     hypotheses, references = [], []
     B = image1.shape[0]
 
-    # Extract reference strings from input_ids + response_mask
+    # Generate visual tokens for each image in the batch
+    with torch.no_grad():
+        feat1 = model.clip_encoder.encode_patches(image1.to(model.clip_encoder.device))  # [B, 49, 512]
+        feat2 = model.clip_encoder.encode_patches(image2.to(model.clip_encoder.device))  # [B, 49, 512]
+    
+    stacked = torch.cat([feat1, feat2], dim=1).to(device)  # [B, 98, 512]
+    visual_tokens = model.connector(stacked)
+
+    eos_token_id = tokenizer.eos_token_id
+    if "<|eot_id|>" in tokenizer.vocab:
+        eos_token_id = tokenizer.vocab["<|eot_id|>"]
+
     for b in range(B):
-        ref_ids = input_ids[b][resp_mask[b].bool()].tolist()
+        # Decode reference
+        ref_ids = input_ids[b][resp_mask[b] == 1].tolist()
         references.append(tokenizer.decode(ref_ids, skip_special_tokens=True))
 
-    # Generate using the instruction portion only (instruction = everything before response)
-    # Build instruction input_ids: tokens where response_mask == 0 and attention_mask == 1
-    attn_mask = batch["attention_mask"].to(device)
-    for b in range(B):
-        # instr tokens = non-response, non-padding tokens
-        instr_mask = (resp_mask[b] == 0) & (batch["attention_mask"][b] == 1)
-        instr_ids  = input_ids[b][instr_mask].unsqueeze(0)        # [1, instr_len]
-        instr_attn = torch.ones_like(instr_ids)
+        # Separate instruction vs response tokens using response_mask
+        mask_list = resp_mask[b].tolist()
+        try:
+            start_resp_idx = mask_list.index(1)
+        except ValueError:
+            start_resp_idx = len(mask_list)
 
-        # Visual prefix for this single sample
-        i1 = image1[b : b + 1]
-        i2 = image2[b : b + 1]
-        with torch.no_grad():
-            feat1 = model.clip_encoder(i1.to(model.clip_encoder.device))
-            feat2 = model.clip_encoder(i2.to(model.clip_encoder.device))
-        stacked = torch.stack([feat1, feat2], dim=1).to(device)
-        visual_tokens = model.connector(stacked)                   # [1, 2, lm_dim]
+        instr_ids = input_ids[b][:start_resp_idx]
+        instr_attn = attn_mask[b][:start_resp_idx]
 
-        vis_prefix_mask = torch.ones(1, visual_tokens.shape[1], device=device, dtype=torch.long)
+        valid_instr_idx = instr_attn.nonzero(as_tuple=True)[0]
+        if len(valid_instr_idx) > 0:
+            first_valid = valid_instr_idx[0]
+            instr_ids = instr_ids[first_valid:]
+            instr_attn = instr_attn[first_valid:]
+        
+        instr_ids = instr_ids.unsqueeze(0)    # [1, seq_len]
+        instr_attn = instr_attn.unsqueeze(0)
 
-        embed_fn = (
-            model.llm.base_model.model.model.embed_tokens
-            if model._lora_applied
-            else model.llm.model.embed_tokens
+        # Concate image and instruction token
+        v_toks = visual_tokens[b:b+1] # Get visual token of current sample
+        inputs_embeds, extended_mask = model._inject_visual_tokens(
+            input_ids=instr_ids,
+            attention_mask=instr_attn,
+            visual_tokens=v_toks,
+            num_images=None
         )
-        tok_emb  = embed_fn(instr_ids).to(visual_tokens.dtype)
-        inputs_embeds = torch.cat([visual_tokens, tok_emb], dim=1)  # [1, P+I, D]
-        full_attn = torch.cat([vis_prefix_mask, instr_attn], dim=1)
 
-        out_ids = model.llm.generate(
+        # Generate response
+        output_ids = model.llm.generate(
             inputs_embeds=inputs_embeds,
-            attention_mask=full_attn,
-            max_new_tokens=cfg.get("max_new_tokens", 128),
-            do_sample=False,   # greedy for reproducibility during eval
-            pad_token_id=tokenizer.eos_token_id,
-            eos_token_id=tokenizer.eos_token_id,
+            attention_mask=extended_mask,
+            max_new_tokens=cfg.get("gen_max_new_tokens", 128),
+            do_sample=False,
+            pad_token_id=tokenizer.pad_token_id,
+            eos_token_id=eos_token_id,
+            repetition_penalty=1.2,
+            no_repeat_ngram_size=3,
         )
-        # Only new tokens (after the prompt)
-        new_ids = out_ids[0][inputs_embeds.shape[1]:]
-        hypotheses.append(tokenizer.decode(new_ids, skip_special_tokens=True))
 
+        # When inputs_embeds is used, generate() returns only the new token IDs.
+        hypotheses.append(tokenizer.decode(output_ids[0], skip_special_tokens=True))
+    
     model.train()
     return hypotheses, references
 
@@ -198,7 +217,7 @@ def validate(
         # Loss pass
         with autocast_ctx:
             logits = model(image1, image2, input_ids, attention_mask, num_images)
-            loss   = masked_ce_loss(logits, input_ids, response_mask)
+            loss   = masked_ce_loss(logits, input_ids, response_mask, tokenizer.pad_token_id)
         total_loss     += loss.item()
         n_loss_batches += 1
 
@@ -207,6 +226,9 @@ def validate(
             hyps, refs = generate_batch(model, batch, tokenizer, device, cfg)
             all_hyps.extend(hyps)
             all_refs.extend(refs)
+    
+    print("all_hyps: ", all_hyps)
+    print("all_refs: ", all_refs)
 
     metrics = {"val_loss": total_loss / max(n_loss_batches, 1)}
     if all_hyps:
@@ -252,6 +274,7 @@ def train(cfg: dict) -> None:
     vlm_cfg = VLMLlamaConfig(
         lm_name=cfg["lm_name"],
         num_images=cfg.get("num_images", 2),
+        num_visual_tokens=cfg.get("num_visual_tokens", 16),
         dropout=cfg.get("dropout", 0.0),
         lora_rank=cfg.get("lora_rank", 16),
         lora_alpha=cfg.get("lora_alpha", 32),
@@ -339,11 +362,22 @@ def train(cfg: dict) -> None:
     global_step   = 0
     log_every     = cfg.get("log_every", 20)
     max_grad_norm = float(cfg.get("max_grad_norm", 1.0))
+    accum_steps   = int(cfg.get("gradient_accumulation_steps", 1))
+
+    # Debug: show a training sample
+    batch = next(iter(train_loader))
+    sample_ids = batch["input_ids"][0].tolist()
+    sample_mask = batch["response_mask"][0].tolist()
+    print("\n" + "=" * 60)
+    trained_tokens = [t for t, m in zip(sample_ids, sample_mask) if m == 1]
+    print(tokenizer.decode(trained_tokens))
+    print("="*50 + "\n")
 
     for epoch in range(1, cfg["epochs"] + 1):
         model.train()
         epoch_loss  = 0.0
         epoch_start = time.time()
+        optimizer.zero_grad()
 
         for step, batch in enumerate(train_loader, 1):
             image1         = batch["image1"].to(device)
@@ -353,32 +387,36 @@ def train(cfg: dict) -> None:
             response_mask  = batch["response_mask"].to(device)
             num_images     = batch["num_images"].to(device)
 
-            optimizer.zero_grad()
-
             with autocast_ctx:
                 logits = model(image1, image2, input_ids, attention_mask, num_images)
-                loss   = masked_ce_loss(logits, input_ids, response_mask)
+                loss   = masked_ce_loss(logits, input_ids, response_mask, pad_token_id=tokenizer.pad_token_id)
+                loss   = loss / accum_steps
 
             if scaler is not None:
                 scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-                scaler.step(optimizer)
-                scaler.update()
             else:
                 loss.backward()
-                nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-                optimizer.step()
 
-            scheduler.step()
-            global_step += 1
-            epoch_loss  += loss.item()
+            if step % accum_steps == 0 or step == len(train_loader):
+                if scaler is not None:
+                    scaler.unscale_(optimizer)
+                    nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+                    optimizer.step()
+                optimizer.zero_grad()
+                scheduler.step()
+                global_step += 1
 
-            if global_step % log_every == 0:
+            epoch_loss += loss.item() * accum_steps
+
+            if global_step % log_every == 0 and step % accum_steps == 0:
                 lrs = {g["name"]: g["lr"] for g in optimizer.param_groups if "name" in g}
                 print(
                     f"  [epoch {epoch}  step {global_step:>6}]  "
-                    f"loss={loss.item():.4f}  "
+                    f"loss={loss.item()*accum_steps:.4f}  "
                     + "  ".join(f"lr_{k}={v:.2e}" for k, v in lrs.items())
                 )
 
@@ -437,6 +475,7 @@ def _overfit_test(
     n_steps       = cfg.get("overfit_steps", 30)
     target_loss   = cfg.get("overfit_target_loss", 1.0)
     max_grad_norm = float(cfg.get("max_grad_norm", 1.0))
+    tokenizer = AutoTokenizer.from_pretrained(cfg["lm_name"])
 
     print(f"\n[Stage 2] Overfit-batch test: {n_steps} steps, target loss < {target_loss}")
 
@@ -453,7 +492,7 @@ def _overfit_test(
         optimizer.zero_grad()
         with autocast_ctx:
             logits = model(image1, image2, input_ids, attention_mask, num_images)
-            loss   = masked_ce_loss(logits, input_ids, response_mask)
+            loss   = masked_ce_loss(logits, input_ids, response_mask, pad_token_id=tokenizer.pad_token_id)
 
         if scaler is not None:
             scaler.scale(loss).backward()

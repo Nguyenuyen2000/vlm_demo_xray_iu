@@ -105,7 +105,7 @@ class IUXRayDualDataset(Dataset):
     def __getitem__(self, idx: int) -> dict:
         rec = self.records[idx]
 
-        # ── Images ───────────────────────────────────────────────────────────
+        # ── 1. Load Images ───────────────────────────────────────────────────
         image1 = self._load_image(rec["image1_path"])
         if rec.get("image2_path"):
             image2 = self._load_image(rec["image2_path"])
@@ -113,52 +113,85 @@ class IUXRayDualDataset(Dataset):
             image2 = self._zero_image.clone()
         num_images = int(rec.get("num_images", 1))
 
-        # ── Tokenise ─────────────────────────────────────────────────────────
-        # Format: [BOS] instruction [EOS] output [EOS]
-        # response_mask = 1 only on the output tokens
         tok = self.tokenizer
 
-        bos_id = tok.bos_token_id
-        eos_id = tok.eos_token_id
-        pad_id = tok.pad_token_id  # set to eos for GPT-2/Llama-style tokenisers
+        # ── 2. Xây dựng Prompt (ChatML Format) ───────────────────────────────
+        user_text  = "Analyze the provided chest X-rays and describe the radiological findings."
+        chat_messages = [
+            {"role": "system", "content": "You are a helpful and precise radiology assistant."},
+            {"role": "user",   "content": user_text}
+        ]
 
-        instr_ids = tok(rec["instruction"], add_special_tokens=False)["input_ids"]
-        resp_ids  = tok(rec["output"],      add_special_tokens=False)["input_ids"]
+        try:
+            raw_out = tok.apply_chat_template(
+                chat_messages,
+                tokenize=True,
+                add_generation_prompt=True
+            )
+            
+            if isinstance(raw_out, dict) and "input_ids" in raw_out:
+                prompt_ids = raw_out["input_ids"]
+            elif hasattr(raw_out, "input_ids"):
+                prompt_ids = raw_out.input_ids
+            else:
+                prompt_ids = raw_out
 
-        # Full sequence: BOS + instruction + EOS + response + EOS
-        if bos_id is not None:
-            seq = [bos_id] + instr_ids + [eos_id] + resp_ids + [eos_id]
-        else:
-            seq = instr_ids + [eos_id] + resp_ids + [eos_id]
+            if hasattr(prompt_ids, "tolist"):
+                prompt_ids = prompt_ids.tolist()
+            
+            if isinstance(prompt_ids, list) and len(prompt_ids) > 0 and isinstance(prompt_ids[0], list):
+                prompt_ids = prompt_ids[0]
+                
+        except Exception:
+            prompt_ids = [tok.bos_token_id] + tok(user_text, add_special_tokens=False)["input_ids"]
 
-        # Length of the instruction portion (everything before response)
-        instr_len = (1 if bos_id is not None else 0) + len(instr_ids) + 1  # +1 for sep EOS
+        prompt_ids = [int(x) for x in prompt_ids]
 
-        # Truncate to max_token_len
+        # ── 3. Tokenize Output và lấy Special Tokens ─────────────────────────
+        resp_ids = tok(rec["output"], add_special_tokens=False)["input_ids"]
+        resp_ids = [int(x) for x in resp_ids]
+
+        # Lấy eot_id chuẩn xác nhất của Llama-3
+        eot_id = tok.convert_tokens_to_ids("<|eot_id|>")
+        if eot_id == tok.unk_token_id or eot_id is None:
+            eot_id = tok.eos_token_id
+
+        # Tránh xung đột pad_id (Dùng 0 nếu mô hình không có pad_token)
+        pad_id = tok.pad_token_id if tok.pad_token_id is not None else 0
+
+        # ── 4. Lắp ghép và Xử lý Truncation (Chống mất EOT_ID) ───────────────
+        seq = prompt_ids + resp_ids + [eot_id]
+        instr_len = len(prompt_ids)
+
         if len(seq) > self.max_token_len:
             seq = seq[: self.max_token_len]
+            # [QUAN TRỌNG]: Ép token cuối cùng phải là token kết thúc để mô hình biết dừng
+            seq[-1] = eot_id 
 
-        seq_len      = len(seq)
-        pad_len      = self.max_token_len - seq_len
+        seq_len = len(seq)
+        pad_len = self.max_token_len - seq_len
+        
+        # ── 5. Masks và Padding ──────────────────────────────────────────────
         attention_mask = [1] * seq_len + [0] * pad_len
         seq            = seq + [pad_id] * pad_len
 
-        # response_mask: 1 for tokens that belong to the response (loss target)
+        # response_mask: Chỉ mask ở phần chữ câu trả lời và eot_id
         resp_start = min(instr_len, self.max_token_len)
-        resp_end   = min(seq_len, self.max_token_len)
+        resp_end   = seq_len # seq_len đã bị chặn bởi max_token_len nên dùng luôn
+        
         response_mask = (
             [0] * resp_start
             + [1] * max(0, resp_end - resp_start)
-            + [0] * (self.max_token_len - resp_end)
+            + [0] * pad_len  # Vùng padding luôn là 0
         )
 
         return {
-            "image1":         image1,
-            "image2":         image2,
-            "num_images":     num_images,
-            "input_ids":      torch.tensor(seq,            dtype=torch.long),
+            "image1": image1,
+            "image2": image2,
+            "num_images": num_images,
+            "input_ids": torch.tensor(seq, dtype=torch.long),
             "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
-            "response_mask":  torch.tensor(response_mask,  dtype=torch.long),
+            "response_mask": torch.tensor(response_mask, dtype=torch.long),
         }
 
     def _load_image(self, path: str) -> torch.Tensor:
@@ -196,7 +229,15 @@ def build_dual_dataloaders(
 
     splits = {}
     for split in ("train", "val", "test"):
-        path    = jsonl_dir / f"instruction_{split}.jsonl"
+        path = jsonl_dir / f"instruction_{split}.jsonl"
+        if not path.exists():
+            raise FileNotFoundError(
+                f"[IUXRayDual] Missing JSONL file: {path}\n"
+                f"  Generate it first by running:\n"
+                f"    python scripts/preprocess_xml_to_jsonl.py "
+                f"--data_root data/ --output_dir data/\n"
+                f"  (Requires IU X-Ray images + reports under data/images/ and data/reports/)"
+            )
         records = load_jsonl(path)
         augment = split == "train"
         splits[split] = IUXRayDualDataset(

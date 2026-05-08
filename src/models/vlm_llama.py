@@ -35,6 +35,7 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from src.models.clip_encoder import CLIPEncoder, CLIP_DIM
@@ -48,8 +49,9 @@ class VLMLlamaConfig:
     lm_name: str = "meta-llama/Llama-3.2-1B-Instruct"
     clip_model_name: str = "ViT-B/32"
     clip_cache_dir: Optional[str] = None
-    num_images: int = 2          # visual tokens prepended per sample
-    dropout: float = 0.0         # connector dropout (0 = off for Llama scale)
+    num_images: int = 2          # number of images per sample
+    num_visual_tokens: int = 16  # patch tokens per image after spatial pooling (49 → 16)
+    dropout: float = 0.0         # connector dropout
     # LoRA (populated by apply_lora)
     lora_rank: int = 16
     lora_alpha: int = 32
@@ -128,6 +130,21 @@ class VLMLlama(nn.Module):
         for p in self.connector.parameters():
             p.requires_grad_(True)
 
+    def _pool_patches(self, patch_tokens: torch.Tensor) -> torch.Tensor:
+        """
+        Reduce [B, num_patches, dim] → [B, num_visual_tokens, dim] via adaptive avg pooling.
+        This drastically cuts memory: 49 patches → 16 tokens per image.
+        """
+        n = self.cfg.num_visual_tokens
+        if patch_tokens.shape[1] <= n:
+            return patch_tokens
+        # F.adaptive_avg_pool1d expects [B, C, L]; patches are [B, L, C]
+        pooled = F.adaptive_avg_pool1d(
+            patch_tokens.transpose(1, 2),  # [B, dim, num_patches]
+            n                              # output length
+        ).transpose(1, 2)                  # [B, num_visual_tokens, dim]
+        return pooled
+
     # ── LoRA ──────────────────────────────────────────────────────────────────
 
     def apply_lora(
@@ -197,15 +214,19 @@ class VLMLlama(nn.Module):
         """
         device = next(self.connector.parameters()).device
 
-        # 1. Encode images with CLIP → [B, 2, clip_dim]
+        # 1. Encode images with CLIP → patch tokens [B, num_patches, clip_dim]
         with torch.no_grad():
-            feat1 = self.clip_encoder(image1.to(self.clip_encoder.device))  # [B, 512]
-            feat2 = self.clip_encoder(image2.to(self.clip_encoder.device))  # [B, 512]
+            feat1 = self.clip_encoder.encode_patches(image1.to(self.clip_encoder.device))  # [B, 49, 512]
+            feat2 = self.clip_encoder.encode_patches(image2.to(self.clip_encoder.device))  # [B, 49, 512]
 
-        stacked = torch.stack([feat1, feat2], dim=1).to(device)  # [B, 2, 512]
+        # Pool 49 → num_visual_tokens (default 16) per image to reduce memory
+        feat1 = self._pool_patches(feat1)  # [B, 16, 512]
+        feat2 = self._pool_patches(feat2)  # [B, 16, 512]
 
-        # 2. Project to LLM embedding space → [B, 2, lm_dim]
-        visual_tokens = self.connector(stacked)  # [B, 2, lm_dim]
+        stacked = torch.cat([feat1, feat2], dim=1).to(device)  # [B, 32, 512]
+
+        # 2. Project to LLM embedding space → [B, 32, lm_dim]
+        visual_tokens = self.connector(stacked)  # [B, 32, lm_dim]
 
         # 3. Ensure inputs are on the right device
         input_ids      = input_ids.to(device)
@@ -227,10 +248,8 @@ class VLMLlama(nn.Module):
         )
         # outputs.logits: [B, T_full, vocab_size]
         # We only care about the text positions — drop visual prefix positions
-        # (2 visual tokens were prepended in _inject_visual_tokens)
         logits_full = outputs.logits  # [B, T_full, vocab_size]
-        # Strip off the leading visual token positions so shape matches input_ids
-        n_prepended = visual_tokens.shape[1]  # 2
+        n_prepended = visual_tokens.shape[1]  # 98 patch tokens (49 per image × 2 images)
         logits = logits_full[:, n_prepended:, :]  # [B, T, vocab_size]
         return logits
 
@@ -275,18 +294,32 @@ class VLMLlama(nn.Module):
             else self.llm.model.embed_tokens
         )
         tok_emb = embed_fn(input_ids.to(device))  # [B, T, lm_dim]
-        tok_emb = tok_emb.to(visual_tokens.dtype)
+        # Cast visual tokens to match the LLM embedding dtype (e.g. bfloat16)
+        visual_tokens = visual_tokens.to(tok_emb.dtype)
 
-        # Prepend visual tokens
-        inputs_embeds = torch.cat([visual_tokens, tok_emb], dim=1)  # [B, N+T, lm_dim]
+        
+        if input_ids.shape[1] > 0 and (input_ids[:, 0] == 128000).all():
+            bos_emb = tok_emb[:, 0:1, :]
+            rest_emb = tok_emb[:, 1:, :]
 
-        # Extend attention mask
-        if attention_mask is not None:
-            prefix_mask = torch.ones(B, N, device=device, dtype=attention_mask.dtype)
-            extended_mask = torch.cat([prefix_mask, attention_mask], dim=1)
+            # Sequence [BOS] -> [VISUAL TOKENS] -> [REST OF SEQUENCE]
+            inputs_embeds = torch.cat([bos_emb, visual_tokens, rest_emb], dim=1)
+
+            # Extend attention mask with 1s for visual tokens
+            if attention_mask is not None:
+                bos_mask = attention_mask[:, 0:1]
+                rest_mask = attention_mask[:, 1:]
+                prefix_mask = torch.ones(B, N, device=device, dtype=attention_mask.dtype)
+                extended_mask = torch.cat([bos_mask, prefix_mask, rest_mask], dim=1)
+            else:
+                extended_mask = None
         else:
-            extended_mask = None
-
+            inputs_embeds = torch.cat([visual_tokens, tok_emb], dim=1)  # [B, N+T, lm_dim]
+            if attention_mask is not None:
+                prefix_mask = torch.ones(B, N, device=device, dtype=attention_mask.dtype)
+                extended_mask = torch.cat([prefix_mask, attention_mask], dim=1)  # [B, N+T]
+            else:
+                extended_mask = None
         return inputs_embeds, extended_mask
 
     # ── Generation ────────────────────────────────────────────────────────────
@@ -299,7 +332,7 @@ class VLMLlama(nn.Module):
         tokenizer,
         prompt: str,
         max_new_tokens: int = 256,
-        temperature: float = 1.0,
+        temperature: float = 0.0,
         top_p: float = 0.9,
     ) -> str:
         """
@@ -323,15 +356,22 @@ class VLMLlama(nn.Module):
         if image2.dim() == 3:
             image2 = image2.unsqueeze(0)
 
+        # Standard Llama-3 EOS token
+        eos_token_id = tokenizer.eos_token_id
+        if "<|eot_id|>" in tokenizer.vocab:
+            eos_token_id = tokenizer.vocab["<|eot_id|>"]
+
         enc = tokenizer(prompt, return_tensors="pt", add_special_tokens=True)
         input_ids      = enc["input_ids"].to(device)
         attention_mask = enc["attention_mask"].to(device)
 
-        # Build visual prefix
-        feat1 = self.clip_encoder(image1.to(self.clip_encoder.device))
-        feat2 = self.clip_encoder(image2.to(self.clip_encoder.device))
-        stacked = torch.stack([feat1, feat2], dim=1).to(device)
-        visual_tokens = self.connector(stacked)  # [1, 2, lm_dim]
+        # Build visual prefix using patch tokens
+        feat1 = self.clip_encoder.encode_patches(image1.to(self.clip_encoder.device))
+        feat2 = self.clip_encoder.encode_patches(image2.to(self.clip_encoder.device))
+        feat1 = self._pool_patches(feat1)  # [1, 16, 512]
+        feat2 = self._pool_patches(feat2)  # [1, 16, 512]
+        stacked = torch.cat([feat1, feat2], dim=1).to(device)   # [1, 32, 512]
+        visual_tokens = self.connector(stacked)  # [1, 32, lm_dim]
 
         inputs_embeds, extended_mask = self._inject_visual_tokens(
             input_ids, attention_mask, visual_tokens, num_images=None
@@ -344,12 +384,13 @@ class VLMLlama(nn.Module):
             do_sample=temperature > 0,
             temperature=temperature if temperature > 0 else 1.0,
             top_p=top_p,
-            pad_token_id=tokenizer.eos_token_id,
-            eos_token_id=tokenizer.eos_token_id,
+            pad_token_id=tokenizer.pad_token_id,
+            eos_token_id=eos_token_id,
+            repetition_penalty=1.2,
+            no_repeat_ngram_size=3,
         )
-        # output_ids includes the prompt; decode only new tokens
-        new_ids = output_ids[0][input_ids.shape[-1]:]
-        return tokenizer.decode(new_ids, skip_special_tokens=True)
+        # When inputs_embeds is used, generate() returns only the new token IDs.
+        return tokenizer.decode(output_ids[0], skip_special_tokens=True)
 
     # ── Param counts ──────────────────────────────────────────────────────────
 

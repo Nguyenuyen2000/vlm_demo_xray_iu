@@ -10,6 +10,7 @@ stage: lora_instruction_finetune
 lm_name: meta-llama/Llama-3.2-1B-Instruct
 connector_type: mlp
 num_images: 2
+num_visual_tokens: 16   # patch tokens per image after spatial pooling (49 → 16)
 
 # Stage 1 checkpoint — projector weights to load before LoRA training
 stage1_checkpoint: checkpoints/stage1/stage1_best.pt
@@ -33,16 +34,16 @@ lora_target_modules:
   - down_proj
 
 # ── Data ──────────────────────────────────────────────────────────────────────
-data_root: data/
-jsonl_dir: data/
-batch_size: 4
+data_root: /media/safe_nas_storage/01_Development/D4/00_Personal/uyenntb/04_VLM_demo/data
+jsonl_dir: /media/safe_nas_storage/01_Development/D4/00_Personal/uyenntb/04_VLM_demo/data
+batch_size: 2
 num_workers: 4
 image_size: 224
 seed: 42
 max_token_len: 256
 
 # ── Optimiser ─────────────────────────────────────────────────────────────────
-learning_rate: 2.0e-4
+learning_rate: 2.0e-5
 weight_decay: 0.01
 warmup_steps: 200
 max_grad_norm: 1.0
@@ -50,6 +51,7 @@ max_grad_norm: 1.0
 # Mixed precision: bf16 recommended for Llama on Ampere+
 precision: bf16
 gradient_checkpointing: true
+gradient_accumulation_steps: 4  # effective batch size = batch_size × accum_steps = 8
 
 # ── Schedule ──────────────────────────────────────────────────────────────────
 epochs: 5
@@ -64,7 +66,7 @@ best_metric: bleu4      # save best checkpoint by BLEU-4
 val_gen_batches: 20     # set lower to speed up validation
 
 # ── Generation ────────────────────────────────────────────────────────────────
-max_new_tokens: 128
+max_new_tokens: 256
 temperature: 0.7
 top_p: 0.9
 
